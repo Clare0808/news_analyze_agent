@@ -2,3 +2,6 @@
 __pycache__/
 *.py[cod]
 .venv/
+evaluation_results/
+evaluation/results/**/article_raw_responses.jsonl
+evaluation/results/**/evidence_diagnostics.json

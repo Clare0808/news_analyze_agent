@@ -17,12 +17,25 @@ openai_client = OpenAI(
 MODEL = os.environ["AZURE_OPENAI_DEPLOYMENT"]
 
 
+class EvidenceValidationError(ValueError):
+    """Keep rejected model output available to an opt-in local audit recorder."""
+
+    def __init__(self, reason, raw_content, evidence_diagnostics, verified_candidates):
+        super().__init__(reason)
+        self.raw_content = raw_content
+        self.evidence_diagnostics = evidence_diagnostics
+        # Candidates are diagnostic only; a failed article must never become usable.
+        self.verified_candidates = verified_candidates
+
+
 # 定義新聞分析函式
 def analyze_news(
     query: str,
     news: dict,
     assessment: dict = None,
-    product: dict = None
+    product: dict = None,
+    *,
+    raw_response_observer=None
 ) -> dict:
 
     # 限制內文長度，避免輸入過長
@@ -91,6 +104,8 @@ def analyze_news(
         【分析原則】
 
         1. 只能根據新聞內文確認事實，不可捏造數據、事件或業者說法。
+        key_facts 可以用自己的話摘要原文事實；evidence 只能逐字引用，
+        inferences 必須與前兩者分開，且 relevance 依新聞與問題的實際關聯判定。
 
         2. 區分三個層次：
         - 新聞事實：新聞明確記載的內容。
@@ -117,8 +132,12 @@ def analyze_news(
         如果沒有足夠證據，請明確寫出無法確認。
         如果提供商品，先依實際 coverage 比對事件風險；沒有提及的保障、除外責任或理賠條件不可推定。
 
-        9. evidence 優先引用新聞內文中的短句。
-        每項證據都必須能在新聞內文中核對。
+        9. evidence 每項只能直接複製【新聞內文】中模型實際看見的單篇、
+        連續且逐字相同的短字串；不得填自己的摘要或「具體事實」改寫。
+        必須保留原文的標點、引號字形、主詞、否定詞、條件、日期、數字及發話者。
+        不得自行加外層引號、修正標點或原文、同義替換、刪除句中限定條件，
+        也不得合併不同位置的文字，或把兩句原文改寫成一個新句子。
+        若無法完整複製連續原文，請不要輸出該條 evidence；勿以相近文字湊數。
 
         10. limitations 應記錄這篇新聞無法支持哪些結論。
 
@@ -135,6 +154,12 @@ def analyze_news(
         - 不得僅因新聞同時提及利率與保險商品，就認定兩者具有因果關係。
         - 若新聞未明確說明原因，必須使用「可能」、「推測」等措辭。
         - 每一項 inference 都必須能對應到具體的新聞事實或可靠的金融機制。
+        - inference 的 basis 必須說明依據哪些原文事實，並區分一般金融機制；
+          若僅依一般機制推論，不能聲稱是本篇新聞證實。
+        - 市場利率上升不等於央行已升息；外幣保單銷售額不等於壽險公司投資收益。
+          金融市場背景也不代表壽險業已發生投資損益。
+        - 假設性金融機制只能以「若…則可能…」描述，在 basis 中寫出
+          成立條件，在 limitations 中列出缺少的部位、時點或損益證據。
 
         3. **金融市場事件時才區分保險業投資影響**
         - 區分既有債券價格變動與新增債券投資收益。
@@ -166,7 +191,7 @@ def analyze_news(
                 "投資收益"
             ],
             "evidence": [
-                "新聞中可以核對的原文或具體事實"
+                "從上方新聞內文逐字複製的一段連續原文，不添加外層引號"
             ],
             "inferences": [
                 {{
@@ -213,6 +238,12 @@ def analyze_news(
     )
 
     raw_content = response.choices[0].message.content
+    if raw_response_observer is not None:
+        try:
+            raw_response_observer(news.get("id"), raw_content)
+        except Exception:
+            # A private audit failure must not change the original analysis outcome.
+            pass
 
     if not raw_content:
         raise ValueError("模型沒有回傳分析內容")
@@ -239,6 +270,12 @@ def analyze_news(
     ]
 
     if missing_fields:
+        if "evidence" in missing_fields:
+            raise EvidenceValidationError(
+                f"模型輸出缺少欄位：{missing_fields}", raw_content,
+                [{"evidence_index": None, "quote": None,
+                  "validation_status": "failed", "failure_reason": "缺少 evidence 欄位",
+                  "start": None, "end": None}], [])
         raise ValueError(
             f"模型輸出缺少欄位：{missing_fields}"
         )
@@ -267,6 +304,12 @@ def analyze_news(
 
     for field in array_fields:
         if not isinstance(result[field], list):
+            if field == "evidence":
+                raise EvidenceValidationError(
+                    "欄位 evidence 必須是陣列", raw_content,
+                    [{"evidence_index": None, "quote": result[field],
+                      "validation_status": "failed", "failure_reason": "evidence 必須是陣列",
+                      "start": None, "end": None}], [])
             raise ValueError(
                 f"欄位 {field} 必須是陣列"
             )
@@ -288,17 +331,37 @@ def analyze_news(
 
     # Only quotes actually shown to the model and present in the source can be cited.
     verified = []
-    for quote in result["evidence"]:
+    diagnostics = []
+    first_failure = None
+    for index, quote in enumerate(result["evidence"]):
+        diagnostic = {"evidence_index": index, "quote": quote,
+                      "validation_status": "failed", "failure_reason": None,
+                      "start": None, "end": None}
         if not isinstance(quote, str):
-            raise ValueError("evidence 必須是原文引句")
+            diagnostic["failure_reason"] = "evidence 必須是原文引句"
+            diagnostics.append(diagnostic)
+            if first_failure is None:
+                first_failure = diagnostic["failure_reason"]
+            continue
         location = find_quote(original_content, quote, visible_passages)
         if location is None:
-            raise ValueError(f"原文或模型可見段落找不到引文：{quote}")
+            diagnostic["failure_reason"] = "原文或模型可見段落找不到引文"
+            diagnostics.append(diagnostic)
+            if first_failure is None:
+                first_failure = f"原文或模型可見段落找不到引文：{quote}"
+            continue
+        # find_quote strips the two ends; keep the raw quote in diagnostics,
+        # but store the exact located slice for downstream offset validation.
+        located_quote = original_content[location[0]:location[1]]
+        diagnostic.update(validation_status="passed", start=location[0], end=location[1])
+        diagnostics.append(diagnostic)
         verified.append({
             "evidence_id": evidence_id(news.get("id") or news.get("url"), *location),
             "news_id": news.get("id"), "url": news.get("url"),
-            "quote": quote, "start": location[0], "end": location[1]
+            "quote": located_quote, "start": location[0], "end": location[1]
         })
+    if first_failure is not None:
+        raise EvidenceValidationError(first_failure, raw_content, diagnostics, verified)
     result["verified_evidence"] = verified
     result["visible_passages"] = [
         {"start": part["start"], "end": part["end"]} for part in visible_passages
