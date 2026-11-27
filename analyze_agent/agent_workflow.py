@@ -36,134 +36,6 @@ INITIAL_TOP_K = 5
 ADDITIONAL_SEARCH_LIMIT = 3
 RECENT_DAYS = 30
 
-
-def core_event_request(query):
-    """Identify an explicit, past event request; never infer one from a hypothetical."""
-    policy = re.search(r"(?:台灣|臺灣|我國|本國).{0,6}(?:中央銀行|央行)|(?:中央銀行|央行).{0,6}(?:台灣|臺灣|我國|本國)", query)
-    if policy and "升息" in query:
-        hypothetical = re.search(r"(?:如果|假如|假設|倘若|若|一旦).{0,16}升息|升息.{0,10}(?:會怎樣|會如何)", query)
-        return None if hypothetical else {"subject": "台灣中央銀行", "action": "升息", "requested_as": "已發生事件"}
-    return None
-
-
-def assess_core_event(query, news_list, eligible_ids=None):
-    """Conservatively verify the requested event against located source passages."""
-    request = core_event_request(query)
-    if request is None:
-        return {"required": False, "evidence_status": "not_required", "supporting_news_ids": [],
-                "contradicting_news_ids": [], "evidence": [], "reason": "問題未明確要求已發生的台灣央行升息事件"}
-
-    evidence = []
-    for news in news_list:
-        news_id = news.get("id")
-        body = str(news.get("content") or "")
-        # Split long paragraphs around clauses as well as sentences, retaining original offsets.
-        for match in re.finditer(r"[^。！？；;，,\n]+[。！？；;，,]?", body):
-            clause = match.group()
-            if "升息" not in clause:
-                continue
-            prefix = body[max(0, match.start() - 24):match.start()]
-            context = body[max(0, match.start() - 50):match.start()]
-            local_subject = bool(re.search(r"央行|中央銀行|聯準會", clause))
-            if not local_subject and not re.search(r"央行|中央銀行|聯準會", prefix):
-                continue
-            # A foreign central bank or bond yield is not a Taiwanese policy decision.
-            foreign_subject = bool(re.search(r"聯準會|美國央行|美國中央銀行", clause if local_subject else prefix))
-            if foreign_subject:
-                kind = "other_subject"
-            elif not local_subject and re.search(r"(?:美國|聯準會).{0,16}(?:央行|中央銀行|升息)", prefix):
-                kind = "other_subject"
-            elif re.search(r"(?:美國|聯準會|歐洲|日本|中國).{0,5}(?:央行|中央銀行)", clause):
-                kind = "other_subject"
-            elif re.search(r"(?:降息|調降).{0,8}(?:而非|不是)升息", clause):
-                kind = "opposite"
-            elif re.search(r"(?:沒有|未曾|並未|尚未|未|不會|暫不|不再).{0,4}升息|(?:不升息|降息)", clause):
-                kind = "negated"
-            elif re.search(r"(?:若|如果|假如|假設|倘若|一旦).{0,12}升息|升息.{0,8}(?:才會|的話)", clause):
-                kind = "conditional"
-            elif re.search(r"(?:是否|會否|可能|預期|預計|有望|研判|恐|考慮|擬|將|或許).{0,12}升息|升息.{0,8}(?:預期|可能|機率|不明朗)", clause):
-                kind = "forecast"
-            elif re.search(r"(?:宣布|宣佈|決議|決定|已|正式|確定|實施).{0,14}升息|升息.{0,8}(?:已|確定|生效)", clause) and (
-                    re.search(r"(?:台灣|臺灣|我國|本國).{0,6}(?:央行|中央銀行)", clause)
-                    or re.search(r"(?:台灣|臺灣|我國|本國).{0,6}(?:央行|中央銀行)", context)):
-                kind = "occurred"
-            else:
-                kind = "ambiguous"
-            start = match.start() + len(clause) - len(clause.lstrip())
-            quote = clause.strip()
-            if not quote:
-                continue
-            evidence.append({"news_id": news_id, "title": news.get("title"),
-                             "source": news.get("source"), "published_date": news.get("date"),
-                             "url": news.get("url"), "quote": quote, "context": context,
-                             "start_offset": start,
-                             "end_offset": start + len(quote), "event_type": kind,
-                             "analysis_verified": eligible_ids is None or news_id in eligible_ids,
-                             "subject_verified": not foreign_subject and bool(re.search(
-                                 r"(?:台灣|臺灣|我國|本國).{0,6}(?:央行|中央銀行)", clause + context)),
-                             "subject_ambiguous": not foreign_subject and not bool(re.search(
-                                 r"(?:台灣|臺灣|我國|本國).{0,6}(?:央行|中央銀行)", clause + context))})
-
-    supporting = list(dict.fromkeys(item["news_id"] for item in evidence
-                                    if item["event_type"] == "occurred" and item["analysis_verified"]
-                                    and item["subject_verified"]))
-    opposing = list(dict.fromkeys(item["news_id"] for item in evidence
-                                  if item["event_type"] in {"negated", "opposite"}
-                                  and (item["subject_verified"] or item["subject_ambiguous"])))
-    status = "confirmed" if supporting and not opposing else (
-        "contradicted" if opposing and not supporting and eligible_ids is None else "unverified")
-    return {"required": True, **request, "evidence_status": status,
-            "supporting_news_ids": supporting, "contradicting_news_ids": opposing,
-            "evidence": evidence, "reason": (
-                "存在相同期間的正反向敘述，無法自動確認事件" if supporting and opposing else
-                "已找到通過核對的事件新聞" if supporting else
-                "檢索新聞否定或反向描述該事件" if opposing else
-                "沒有可核對的已發生事件新聞")}
-
-
-def core_event_missing(assessment):
-    event = assessment.get("core_event") or {}
-    return event.get("required") is True and event.get("evidence_status") != "confirmed"
-
-
-def hypothetical_rate_mechanisms(query, assessment, product=None):
-    """Bounded general-knowledge answer; never treat background news as support."""
-    if (product is not None
-            or assessment.get("core_event", {}).get("required") is not False
-            or not re.search(r"(?:如果|假如|假設|倘若|若|一旦).{0,24}升息", query)
-            or not re.search(r"(?:台灣|臺灣).{0,6}(?:中央銀行|央行)", query)
-            or not re.search(r"壽險|人壽保險", query)
-            or not re.search(r"債券|新投資|再投資", query)
-            or re.search(r"(?:已|曾|確實|是否|有沒有|何時|真的).{0,8}(?:升息|發生)|"
-                         r"(?:升息|事件).{0,8}(?:已|曾|確實|發生)|"
-                         r"(?:實際|已實現|未實現|具體|確定|多少).{0,8}(?:損益|虧損|獲利|賺|收益|報酬|金額|數字)|"
-                         r"(?:損益|虧損|獲利|賺|收益|報酬).{0,8}(?:實際|已實現|未實現|多少|金額|數字)|"
-                         r"(?:哪家|哪間|特定|個別).{0,8}(?:公司|壽險|人壽)|"
-                         r"(?:公司|壽險|人壽).{0,8}(?:實際|已經|確定|虧損|獲利|賺)|"
-                         r"(?:國泰|富邦|新光|南山|台灣|臺灣|元大|全球|遠雄|中國|三商|宏泰|安聯|保誠|友邦|凱基|法國巴黎|第一金).{0,3}人壽|"
-                         r"(?:人壽|壽險).{0,10}(?:公司|股份有限公司)", query)):
-        return []
-    # These are deliberately not copied from model-generated analysis.inferences.
-    # They describe general mechanisms, not a verified event or a company's results.
-    return [
-        {
-            "dimension": "既有債券評價",
-            "mechanism": "若升息傳導至相關市場殖利率並使其上升，既有固定利率債券的市場價格通常可能下跌，形成評價風險；不代表已實現損失。",
-            "knowledge_source": "一般固定收益金融原理：固定利率債券價格與市場殖利率通常反向變動；非本次新聞證實。",
-            "conditions": ["台灣央行未來確實升息，且傳導至相關債券市場殖利率", "壽險業持有對該利率變動敏感的既有固定利率債券"],
-            "limitations": ["價格變動幅度取決於久期、信用利差與市場環境", "財務報表及損益反映取決於會計分類、處分與避險；不能推定整體損失"],
-            "news_support": "none",
-        },
-        {
-            "dimension": "新投資／再投資收益",
-            "mechanism": "若新購或到期再投資時相關債券殖利率較高，新增資金可能取得較高的未來票息或到期收益；不代表壽險公司整體收益已增加。",
-            "knowledge_source": "一般固定收益金融原理：新購與再投資的收益條件取決於投資時點的市場利率；非本次新聞證實。",
-            "conditions": ["台灣央行未來升息且相關新投資標的殖利率上升", "壽險業有可配置或到期再投資資金，並實際按相關條件投資"],
-            "limitations": ["需考慮信用風險、配置、資金成本、負債成本與避險成本", "未有公司部位、交易與帳務資料，不能量化或保證實際投資損益"],
-            "news_support": "none",
-        },
-    ]
-
 # 核實使用者提供的產品資訊
 def validate_product(product):
     if product is None:
@@ -182,7 +54,7 @@ def validate_product(product):
     return {**product, "name": product["name"].strip(),
             "coverage": [item.strip() for item in coverage]}
 
-
+# 檢查日期是否成對提供、格式是否為 YYYY-MM-DD，以及開始日期是否晚於結束日期
 def validate_period(start_date, end_date):
     if (start_date is None) != (end_date is None):
         raise ValueError("必須同時提供 start_date 與 end_date")
@@ -193,7 +65,6 @@ def validate_period(start_date, end_date):
         
         if date.fromisoformat(start_date) > date.fromisoformat(end_date):
             raise ValueError("開始日期不可晚於結束日期")
-
 
 def analysis_context(product, start_date, end_date):
     return {"product": product, "period": {"start_date": start_date, "end_date": end_date}}
@@ -444,8 +315,6 @@ def assess_data_sufficiency(
         result["suggested_search_query"] = ""
         result["suggested_categories"] = {}
 
-    # Independent of the existing background-data status and sufficient flag.
-    result["core_event"] = assess_core_event(query, news_list)
     return result
 
 # 合併新聞並去除重複
@@ -1099,12 +968,12 @@ def synthesize_news_analysis(
         【利率與時間辨識規則】
 
         1. 必須區分：
-        - 聯準會政策利率
-        - 美國公債殖利率
-        - 市場對未來升息的預期
+        - 各國央行的政策利率
+        - 各類債券的市場殖利率
+        - 市場對未來利率變動的預期
 
-        2. 不得將聯準會升息直接等同於
-        美國公債殖利率上升。
+        2. 不同市場的政策利率與債券殖利率不可直接畫上等號；
+        必須有新聞證據支持其方向與關聯。
 
         3. 必須區分：
         - 已發生的事件
@@ -1144,7 +1013,7 @@ def synthesize_news_analysis(
 
         5. 對於保險商品銷售變化，
         必須優先採用新聞中業者明確提出的原因，
-        不可自行將變化歸因於美國公債殖利率。
+        不可自行將變化歸因於利率或債券殖利率變動。
 
         6. 對於保險公司宣告利率調整，
         必須區分商品利率調整的事實
@@ -1168,7 +1037,7 @@ def synthesize_news_analysis(
         10. 因果關係控制：
 
             - 不得因為兩個事件同時發生，就認定兩者存在因果關係。
-            - 不得僅憑 Fed 升息或升息預期，推定美債殖利率必然上升。
+            - 不得僅憑央行政策或市場利率預期，推定債券殖利率必然同方向變動。
             - 新聞明確指出原因，或提供足以支持因果判斷的證據時，才可以將因果關係標記為 established。
             - 若只有事件同時發生、時間上的先後關係或一般產業機制，必須標記為 not_established。
             - 不得將一般產業機制推論寫成特定保險公司的實際決策原因。
@@ -1341,7 +1210,7 @@ def generate_insufficient_report(
     report = {
         "status": "insufficient_data",
         "stage": "pre_analysis_gate",
-        "reason_code": "core_event_unverified" if core_event_missing(assessment) else "insufficient_news",
+        "reason_code": "insufficient_news",
         "synthesis_executed": False,
         "user_question": query,
         "total_news_found": len(news_list),
@@ -1351,18 +1220,13 @@ def generate_insufficient_report(
         "period": period,
         "reason": assessment.get("reason", ""),
         "assessment": assessment,
-        "core_event": assessment.get("core_event"),
         "missing_information": assessment.get(
             "missing_information", []
         ),
         "can_answer": [],
-        "cannot_answer": assessment.get("missing_information", []) +
-                         (["尚無可核對的指定核心事件證據"] if core_event_missing(assessment) else []),
-        "message": ("指定事件尚未核實；可討論一般背景或條件式機制，但不能宣稱事件已發生。"
-                    if core_event_missing(assessment) else
-                    "經過新聞更新及多次檢索後，仍無法取得足夠資料，暫不進行分析。")
+        "cannot_answer": assessment.get("missing_information", []),
+        "message": "經過新聞更新及多次檢索後，仍無法取得足夠資料，暫不進行分析。"
     }
-    report["conditional_mechanisms"] = []
     report["news_supported_facts"] = []
 
     print("\n" + "=" * 60)
@@ -1421,14 +1285,17 @@ def assess_product_impacts(product, analysis_results):
                         "sources": event["sources"]})
     return results
 
-# 執行 Agent
+# 協調 Agent 主流程：初始化資料庫與向量模型、搜尋和評估新聞、視情況補充資料、分析新聞、整合結論並回傳結果
 def run_agent(query: str, product=None, start_date=None, end_date=None):
     if not isinstance(query, str) or not query.strip():
         raise ValueError("問題不可為空")
+
     product = validate_product(product)
     validate_period(start_date, end_date)
+
     period_filter = ({"start_date": start_date, "end_date": end_date} if start_date else
                      {"recent_days": RECENT_DAYS})
+
     print("\n" + "=" * 60)
     print("Insurance News Agent")
     print("=" * 60)
@@ -1464,7 +1331,6 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
     print(f"第一次搜尋找到 {len(news_list)} 篇新聞")
 
     # 評估資料充分性
-
     print("\n[3] 評估新聞資料充分性...")
 
     assessment = assess_data_sufficiency(
@@ -1473,8 +1339,6 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
         searched_queries=searched_queries,
         product=product, start_date=start_date, end_date=end_date
     )
-    assessment["core_event"] = assess_core_event(query, news_list)
-
     print(json.dumps(
         assessment,
         ensure_ascii=False,
@@ -1482,13 +1346,11 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
     ))
 
     # 資料不足時，先執行一次爬蟲
-    if assessment["status"] == "insufficient" or core_event_missing(assessment):
+    if assessment["status"] == "insufficient":
 
         print("\n[4] 新聞資料不足，開始更新最新新聞...")
 
-        # The original crawler remains reserved for general insufficiency: an
-        # event-only gap must not silently update the production news database.
-        categories = get_crawl_categories(assessment) if assessment["status"] == "insufficient" else {}
+        categories = get_crawl_categories(assessment)
 
         print("\n預計更新的新聞分類：")
         print(json.dumps(
@@ -1507,26 +1369,21 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
                 crawl_summary = summarize_crawl_results(crawl_results)
                 print("\n爬蟲執行總結：")
                 print(json.dumps(crawl_summary, ensure_ascii=False, indent=2))
+
             except Exception as e:
                 crawl_summary = {"status": "failed", "error": str(e)}
                 print(f"爬蟲執行失敗：{e}")
 
-        # 爬蟲後或核心事件未核實時，最多補充搜尋三次
+        # 爬蟲後最多補充搜尋三次
         for attempt in range(1, ADDITIONAL_SEARCH_LIMIT + 1):
-
             print("\n" + "=" * 60)
             print(f"補充搜尋 {attempt}/{ADDITIONAL_SEARCH_LIMIT}")
             print("=" * 60)
 
-            search_query = ("台灣中央銀行 升息 決議" if core_event_missing(assessment)
-                            and "台灣中央銀行 升息 決議" not in searched_queries else
-                            "央行 宣布 升息 基準利率" if core_event_missing(assessment)
-                            and "央行 宣布 升息 基準利率" not in searched_queries else
-                            assessment.get("suggested_search_query", "").strip())
+            search_query = assessment.get("suggested_search_query", "").strip()
 
             # 沒有新的關鍵字時，使用尚未補足的資訊產生備援查詢
             if not search_query:
-
                 missing = assessment.get(
                     "missing_information", []
                 )
@@ -1540,7 +1397,6 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
                 not search_query
                 or search_query in searched_queries
             ):
-
                 print("沒有新的有效搜尋關鍵字，停止補充搜尋。")
                 break
 
@@ -1583,8 +1439,6 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
                 searched_queries=searched_queries,
                 product=product, start_date=start_date, end_date=end_date
             )
-            assessment["core_event"] = assess_core_event(query, news_list)
-
             print(json.dumps(
                 assessment,
                 ensure_ascii=False,
@@ -1592,14 +1446,12 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
             ))
 
             # 資料足夠就停止搜尋
-            if assessment["status"] != "insufficient" and not core_event_missing(assessment):
-
+            if assessment["status"] != "insufficient":
                 print("\n資料已足夠，停止補充搜尋。")
                 break
 
     # 最終判斷
-    if assessment["status"] == "insufficient" or core_event_missing(assessment):
-
+    if assessment["status"] == "insufficient":
         print("\n已達搜尋上限，或沒有新的有效搜尋關鍵字。")
 
         return generate_insufficient_report(
@@ -1613,7 +1465,6 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
         )
 
     # 逐篇分析新聞
-
     print("\n[5] 資料已足夠，開始進行新聞分析...")
 
     analysis_results = []
@@ -1652,45 +1503,8 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
             indent=2
         ))
     
-    # Recheck after analysis: a candidate whose article failed quote validation
-    # cannot remain the sole evidence of an occurred event.
-    if assessment.get("core_event", {}).get("required"):
-        eligible_ids = {entry["news"].get("id") for entry in analysis_results
-                        if entry["analysis"].get("relevance") in {"直接相關", "間接相關"}
-                        and entry["analysis"].get("verified_evidence")}
-        assessment["core_event"] = assess_core_event(query, news_list, eligible_ids=eligible_ids)
-        if core_event_missing(assessment):
-            report = generate_insufficient_report(
-                query, news_list, assessment, searched_queries, crawl_summary,
-                product=product, period=period_filter)
-            report["stage"] = "post_analysis_gate"
-            report["reason_code"] = "core_event_unverified_after_analysis"
-            report.update({"analysis_results": analysis_results, "failed_news": failed_news,
-                           "synthesis_result": None})
-            return report
-
     if not analysis_results:
         print("沒有成功分析的新聞，無法進行跨新聞整合。")
-        mechanisms = hypothetical_rate_mechanisms(query, assessment, product=product)
-        if mechanisms:
-            return {
-                "status": "limited_mechanism_answer",
-                "stage": "post_analysis_gate",
-                "reason": "沒有成功的新聞分析；僅提供來自一般金融原理、非本次新聞證實的條件式機制",
-                "reason_code": "general_mechanism_only_no_successful_analysis",
-                "synthesis_executed": False,
-                "assessment": assessment,
-                "analysis_results": [],
-                "failed_news": failed_news,
-                "can_answer": [],
-                "cannot_answer": list(dict.fromkeys(assessment.get("missing_information", []) + [
-                    "所有新聞分析均未通過核對，無法確認實際產業或公司影響",
-                ])),
-                "synthesis_result": None,
-                "conditional_mechanisms": mechanisms,
-                "news_supported_facts": [],
-            }
-
         return {
             "status": "analysis_failed",
             "stage": "post_analysis_gate", "reason": "沒有通過核對的新聞分析",
@@ -1700,32 +1514,31 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
             "failed_news": failed_news,
             "can_answer": [],
             "cannot_answer": assessment.get("missing_information", []) + ["沒有通過核對的新聞分析"],
-            "synthesis_result": None, "conditional_mechanisms": [], "news_supported_facts": []
+            "synthesis_result": None, "news_supported_facts": []
         }
 
     # 逐篇分析失敗或被歸為背景時，原本的充分性判斷不再能直接沿用。
     usable = [item for item in analysis_results
               if item["analysis"].get("relevance") in {"直接相關", "間接相關"}
               and item["analysis"].get("verified_evidence")]
+
     if not usable:
-        mechanisms = hypothetical_rate_mechanisms(query, assessment, product=product)
         gaps = list(dict.fromkeys(assessment.get("missing_information", []) + [
             "成功分析的新聞沒有可核對的相關證據，無法確認實際產業或公司影響",
         ] + (["部分新聞引文未通過核對"] if failed_news else [])))
+
         return {
-            "status": "limited_mechanism_answer" if mechanisms else "insufficient_data",
+            "status": "insufficient_data",
             "stage": "post_analysis_gate",
-            "reason": ("僅能提供一般知識的條件式機制，沒有可支持壽險實際影響的相關新聞證據"
-                       if mechanisms else "成功分析的新聞沒有可核對的相關證據"),
-            "reason_code": "general_mechanism_only" if mechanisms else "no_usable_relevant_evidence",
+            "reason": "成功分析的新聞沒有可核對的相關證據",
+            "reason_code": "no_usable_relevant_evidence",
             "synthesis_executed": False, "assessment": assessment,
             "analysis_results": analysis_results, "failed_news": failed_news,
             "can_answer": [], "cannot_answer": gaps,
-            "synthesis_result": None, "conditional_mechanisms": mechanisms,
+            "synthesis_result": None,
             "news_supported_facts": []
         }
 
-    # This message must reflect a real synthesis invocation, not just arrival at the gate.
     print("\n[6] 開始進行跨新聞整合分析...")
     synthesis_result = None
     validated_result = None
@@ -1742,28 +1555,38 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
         # 逐項驗證：無法核對的結論不可進入正式摘要。
         for field in ("key_findings", "impact_analysis", "risks_and_opportunities"):
             kept = []
+
             for item in synthesis_result[field]:
+
                 candidate = {**synthesis_result, field: [item]}
                 for other in ("key_findings", "impact_analysis", "risks_and_opportunities"):
                     if other != field:
                         candidate[other] = []
+
                 try:
                     validate_synthesis_result(candidate, analysis_results)
                     kept.append(item)
+
                 except (ValueError, TypeError) as error:
                     rejected_findings.append({"field": field, "reason": str(error), "item": item})
+
             synthesis_result[field] = kept
+
         validate_synthesis_result(synthesis_result, analysis_results)
+
         if not any(synthesis_result[field] for field in ("key_findings", "impact_analysis", "risks_and_opportunities")):
             raise ValueError("沒有通過證據核對的正式結論")
-        # Keep the model wording separately; publish only validated findings.
+
+        # 將模型用語分開保存，僅發布經驗證的結果
         verified_texts = [str(item.get("finding") or item.get("impact") or item.get("description"))
                           for field in ("key_findings", "impact_analysis", "risks_and_opportunities")
                           for item in synthesis_result[field]]
+
         model_summary = synthesis_result.get("overall_summary")
+
         synthesis_result["original_overall_summary"] = model_summary
-        # Exact-string inclusion is not a semantic test. Preserve fluent model wording
-        # for review; the published summary is made only from verified conclusions.
+
+        # 包含完全相同的字串並非語意測試
         synthesis_result["overall_summary"] = "；".join(verified_texts)
         synthesis_result["summary_source"] = "verified_findings"
         synthesis_result["summary_evidence_ids"] = list(dict.fromkeys(
@@ -1786,6 +1609,7 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
     except Exception as e:
         print("\n跨新聞整合失敗：")
         print(str(e))
+
         return {
             "status": "synthesis_failed", "assessment": assessment,
             "stage": "synthesis", "reason_code": "synthesis_validation_failed",
@@ -1793,32 +1617,37 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
             "analysis_results": analysis_results, "failed_news": failed_news,
             "can_answer": [], "cannot_answer": ["跨新聞結論未通過核對"],
             "rejected_findings": rejected_findings, "synthesis_result": None,
-            "error": str(e), "conditional_mechanisms": [], "news_supported_facts": []
+            "error": str(e), "news_supported_facts": []
         }
 
     print("\nWorkflow 執行完成！")
 
     verified_ids = {support["news_id"] for field in ("key_findings", "impact_analysis", "risks_and_opportunities")
                     for item in validated_result[field] for support in item["supporting_news"]}
+
     verified_scope = list(dict.fromkeys(
         str(item.get("finding") or item.get("impact") or item.get("description"))
         for field in ("key_findings", "impact_analysis", "risks_and_opportunities")
         for item in validated_result[field]
     ))
+
     product_impacts = assess_product_impacts(product, analysis_results)
     final_status = "completed"
     relevant_ids = {item["news"].get("id") for item in analysis_results
                     if item["analysis"].get("relevance") in {"直接相關", "間接相關"}}
+
     if (assessment["status"] == "partially_sufficient" or failed_news or rejected_findings
             or not relevant_ids.issubset(verified_ids)):
         final_status = "partially_completed"
-    # A literal match is only a candidate, not confirmed coverage or impact.
+
+    # 字面相符僅為候選項目，並非已確認的涵蓋範圍或影響
     if product is None:
         product_analysis_status = "not_provided"
     elif any(item["matched_coverage"] for item in product_impacts):
         product_analysis_status = "candidate_match_unconfirmed"
     else:
         product_analysis_status = "unconfirmed"
+
     final_gaps = (assessment.get("missing_information", []) +
                   [str(gap) for gap in validated_result.get("information_gaps", [])] +
                   (["部分新聞分析失敗，未能交叉驗證"] if failed_news else []) +
@@ -1829,6 +1658,7 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
                    if product is not None and product_analysis_status == "unconfirmed" else []) +
                   (["文字對應僅為候選，理賠條件及商品影響方向與程度尚未確認"]
                    if product_analysis_status == "candidate_match_unconfirmed" else []))
+
     return {
         "status": final_status,
         "stage": "completed", "reason_code": "validated_synthesis",
@@ -1840,7 +1670,6 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
         "failed_news": failed_news,
         "rejected_findings": rejected_findings,
         "can_answer": verified_scope,
-        "conditional_mechanisms": [],
         "news_supported_facts": [
             {"finding": item["finding"], "supporting_news": item["supporting_news"]}
             for item in validated_result["key_findings"] if item.get("finding_type") == "fact"
@@ -1853,6 +1682,8 @@ def run_agent(query: str, product=None, start_date=None, end_date=None):
         "synthesis_result": validated_result
     }
 
+# 讀取使用者輸入的問題、商品名稱、保障項目和日期
+# 呼叫 run_agent()，最後將結果以 JSON 格式印出
 def main():
     query = input("請輸入你的問題：")
 
@@ -1862,12 +1693,16 @@ def main():
 
     name = input("商品名稱（留空僅分析新聞）：").strip()
     product = None
+
     if name:
         coverage = input("保障項目（以逗號分隔，請依實際條款輸入）：")
         product = {"name": name, "coverage": [item.strip() for item in coverage.split(",") if item.strip()]}
+
     start_date = input("分析開始日期 YYYY-MM-DD（留空使用最近 30 天）：").strip() or None
     end_date = input("分析結束日期 YYYY-MM-DD（與開始日期一併填寫）：").strip() or None
+
     result = run_agent(query, product=product, start_date=start_date, end_date=end_date)
+
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 if __name__ == "__main__":
